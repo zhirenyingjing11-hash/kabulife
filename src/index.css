@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", Meiryo, sans-serif;
+  --color-ink: #1c2434;
+  --color-paper: #f4ead7;
+  --color-paper-2: #efe2c8;
+  --color-navy: #1b2a4a;
+  --color-navy-2: #24365c;
+  --color-vermilion: #c44536;
+  --color-gold: #d4a017;
+  --color-leaf: #2f8f62;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  color: var(--color-ink);
+  background:
+    radial-gradient(circle at 12% 8%, rgba(212, 160, 23, 0.18), transparent 28%),
+    radial-gradient(circle at 88% 0%, rgba(196, 69, 54, 0.12), transparent 26%),
+    linear-gradient(180deg, #1b2a4a 0%, #24365c 38%, #f4ead7 38%, #efe2c8 100%);
+}
+
+button,
+input {
+  font-family: inherit;
+}
+
+.board-scroll {
+  scrollbar-width: thin;
+}
+
+@keyframes token-hop {
+  0% { transform: translate(-50%, -70%) scale(1); }
+  40% { transform: translate(-50%, -110%) scale(1.08); }
+  100% { transform: translate(-50%, -70%) scale(1); }
+}
+
+@keyframes dice-spin {
+  0% { transform: rotateX(0deg) rotateY(0deg); }
+  100% { transform: rotateX(720deg) rotateY(540deg); }
+}
+
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.animate-fade-up {
+  animation: fade-up 0.35s ease-out;
+}
+
+.token-hop {
+  animation: token-hop 0.28s ease-in-out;
+}
+
+.dice-spinning {
+  animation: dice-spin 0.7s linear infinite;
+}
