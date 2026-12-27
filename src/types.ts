@@ -10,7 +10,9 @@ export type TileKind =
   | 'quiet'
   | 'goal'
 
-export type AccountType = 'nisa' | 'tokutei'
+export type AccountType = 'nisa' | 'tokutei' | 'margin'
+
+export type CompanyMood = 'excellent' | 'good' | 'normal' | 'weak' | 'bad'
 
 export type Sector =
   | 'defense'
@@ -90,8 +92,14 @@ export interface ChoiceOption {
   hint: string
 }
 
+export interface PayoutNotice {
+  title: string
+  body: string
+  highlight: string
+}
+
 export interface PendingEvent {
-  kind: 'news' | 'life' | 'chance' | 'payday' | 'bonus' | 'quiet' | 'margin'
+  kind: 'news' | 'life' | 'chance' | 'payday' | 'bonus' | 'quiet' | 'margin' | 'salary'
   title: string
   body: string
   flavor?: string
@@ -114,6 +122,8 @@ export interface GameState {
   bonus: number
   marginEnabled: boolean
   marginDebt: number
+  companyMood: CompanyMood
+  payoutNotice: PayoutNotice | null
   nisaUsedLifetime: number
   nisaUsedYear: number
   nisaYearly: number

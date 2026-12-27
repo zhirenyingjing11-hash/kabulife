@@ -4,6 +4,7 @@ import { getMode } from '../data/modes'
 import { STOCKS, getStock } from '../data/stocks'
 import type {
   AccountType,
+  CompanyMood,
   GameState,
   Holding,
   ModeId,
@@ -13,9 +14,22 @@ import type {
 
 export const TAX_RATE = 0.20315
 export const NISA_LIFETIME = 18_000_000
-export const MARGIN_RATE = 2
-export const MARGIN_INTEREST = 0.028
+export const MARGIN_RATE = 3
+export const MARGIN_INTEREST_PER_TURN = 0.004
 export const MAINTENANCE_MIN = 0.3
+export const MAINTENANCE_WARN = 0.4
+export const MARGIN_UNLOCK_ASSETS = 3_000_000
+export const MARGIN_DEPOSIT_RATE = 1 / 3
+
+export const COMPANY_MOODS: Record<CompanyMood, { label: string; multiplier: number }> = {
+  excellent: { label: '絶好調', multiplier: 2 },
+  good: { label: '好調', multiplier: 1.5 },
+  normal: { label: '普通', multiplier: 1 },
+  weak: { label: '不振', multiplier: 0.5 },
+  bad: { label: '業績悪化', multiplier: 0.25 },
+}
+
+const MOOD_ORDER: CompanyMood[] = ['bad', 'weak', 'normal', 'good', 'excellent']
 
 function rand(): number {
   return Math.random()
@@ -56,6 +70,8 @@ export function createGame(modeId: ModeId): GameState {
     bonus: mode.bonus,
     marginEnabled: mode.marginEnabled,
     marginDebt: 0,
+    companyMood: 'normal',
+    payoutNotice: null,
     nisaUsedLifetime: 0,
     nisaUsedYear: 0,
     nisaYearly: mode.nisaYearly,
@@ -86,12 +102,79 @@ export function stockValue(state: GameState): number {
   return state.holdings.reduce((sum, holding) => sum + holdingValue(state, holding), 0)
 }
 
+export function cashStockValue(state: GameState): number {
+  return state.holdings
+    .filter((holding) => holding.account !== 'margin')
+    .reduce((sum, holding) => sum + holdingValue(state, holding), 0)
+}
+
+export function marginPositionValue(state: GameState): number {
+  return state.holdings
+    .filter((holding) => holding.account === 'margin')
+    .reduce((sum, holding) => sum + holdingValue(state, holding), 0)
+}
+
 export function totalAssets(state: GameState): number {
   return state.cash + stockValue(state) - state.marginDebt
 }
 
 export function unrealizedPnl(state: GameState, holding: Holding): number {
   return (state.prices[holding.ticker] - holding.avgCost) * holding.shares
+}
+
+export function unrealizedPnlPct(state: GameState, holding: Holding): number {
+  const cost = holding.avgCost * holding.shares
+  if (cost === 0) return 0
+  return unrealizedPnl(state, holding) / cost
+}
+
+export function portfolioPnl(state: GameState): number {
+  return state.holdings.reduce((sum, holding) => sum + unrealizedPnl(state, holding), 0)
+}
+
+export function portfolioCost(state: GameState): number {
+  return state.holdings.reduce((sum, holding) => sum + holding.avgCost * holding.shares, 0)
+}
+
+export function portfolioPnlPct(state: GameState): number {
+  const cost = portfolioCost(state)
+  if (cost === 0) return 0
+  return portfolioPnl(state) / cost
+}
+
+export function marginDeposit(state: GameState): number {
+  return Math.round(marginPositionValue(state) * MARGIN_DEPOSIT_RATE)
+}
+
+export function maintenanceRatio(state: GameState): number | null {
+  const exposure = marginPositionValue(state)
+  if (exposure <= 0) return null
+  return totalAssets(state) / exposure
+}
+
+export function marginBuyingPower(state: GameState): number {
+  if (!state.marginEnabled) return 0
+  const equity = Math.max(0, totalAssets(state))
+  const exposure = marginPositionValue(state)
+  const leverageRoom = Math.max(0, equity * MARGIN_RATE - exposure)
+  const collateralRoom = Math.max(0, state.cash / MAINTENANCE_MIN - exposure)
+  return Math.max(0, Math.min(leverageRoom, collateralRoom))
+}
+
+export function marginUnlockHint(state: GameState): string {
+  if (state.marginEnabled) return '信用取引は利用できます。'
+  if (state.mode === 'highrisk') return 'ハイリスク挑戦では最初から使えます。'
+  return `総資産が${MARGIN_UNLOCK_ASSETS.toLocaleString('ja-JP')}円に届くか、チャンスマスで口座開設できると解放されます。`
+}
+
+export function canUnlockMargin(state: GameState): boolean {
+  return !state.marginEnabled && totalAssets(state) >= MARGIN_UNLOCK_ASSETS
+}
+
+export function unlockMargin(state: GameState): GameState {
+  if (state.marginEnabled) return state
+  if (!canUnlockMargin(state) && state.mode !== 'highrisk') return state
+  return pushLog({ ...state, marginEnabled: true }, '信用取引口座を開設しました。レバレッジは最大3倍です。')
 }
 
 export function annualDividend(state: GameState): number {
@@ -101,12 +184,9 @@ export function annualDividend(state: GameState): number {
   }, 0)
 }
 
-export function buyingPower(state: GameState): number {
-  if (!state.marginEnabled) return Math.max(0, state.cash)
-  const equity = totalAssets(state)
-  const maxPosition = Math.max(0, equity * MARGIN_RATE)
-  const room = Math.max(0, maxPosition - stockValue(state))
-  return Math.max(0, state.cash + room)
+export function buyingPower(state: GameState, account: AccountType = 'tokutei'): number {
+  if (account === 'margin') return marginBuyingPower(state)
+  return Math.max(0, state.cash)
 }
 
 export function nisaRemaining(state: GameState): number {
@@ -201,29 +281,34 @@ export function buyShares(
   if (shares <= 0) return { state, error: '株数を選んでください。' }
   const price = state.prices[ticker]
   const cost = price * shares
+  if (account === 'margin') {
+    if (!state.marginEnabled) {
+      return { state, error: `信用取引はまだ使えません。${marginUnlockHint(state)}` }
+    }
+    if (cost > marginBuyingPower(state) + 1) {
+      return { state, error: '信用余力が足りません。建玉を減らすか、保証金になる現金を残してください。' }
+    }
+    const next: GameState = {
+      ...state,
+      marginDebt: roundYen(state.marginDebt + cost),
+      holdings: upsertBuy(state.holdings, ticker, 'margin', shares, price),
+    }
+    const stock = getStock(ticker)
+    return {
+      state: snapshotAssets(pushLog(next, `${stock.shortName}を${shares}株、信用取引で買い建て。`)),
+    }
+  }
+
   if (account === 'nisa' && cost > nisaRemaining(state) + 1) {
     return { state, error: 'NISAの非課税枠が足りません。特定口座に切り替えるか、株数を減らしてください。' }
   }
-  const power = buyingPower(state)
-  if (cost > power + 1) {
-    return { state, error: '買付余力が足りません。株数を減らすか、売却して資金を作ってください。' }
-  }
-
-  let cash = state.cash
-  let marginDebt = state.marginDebt
-  if (cost <= cash) {
-    cash -= cost
-  } else {
-    const borrow = cost - cash
-    if (!state.marginEnabled) return { state, error: '現金が足りません。' }
-    cash = 0
-    marginDebt += borrow
+  if (cost > state.cash + 1) {
+    return { state, error: '現金が足りません。信用取引を使うか、株数を減らしてください。' }
   }
 
   const next: GameState = {
     ...state,
-    cash: roundYen(cash),
-    marginDebt: roundYen(marginDebt),
+    cash: roundYen(state.cash - cost),
     holdings: upsertBuy(state.holdings, ticker, account, shares, price),
     nisaUsedLifetime: account === 'nisa' ? state.nisaUsedLifetime + cost : state.nisaUsedLifetime,
     nisaUsedYear: account === 'nisa' ? state.nisaUsedYear + cost : state.nisaUsedYear,
@@ -248,15 +333,15 @@ export function sellShares(
   if (qty <= 0) return { state, error: '株数を選んでください。' }
 
   const price = state.prices[ticker]
-  const proceeds = price * qty
   const gain = (price - holding.avgCost) * qty
-  const tax = account === 'tokutei' && gain > 0 ? gain * TAX_RATE : 0
-  let cash = state.cash + proceeds - tax
+  const tax = (account === 'tokutei' || account === 'margin') && gain > 0 ? gain * TAX_RATE : 0
+  let cash = state.cash
   let marginDebt = state.marginDebt
-  if (marginDebt > 0) {
-    const repay = Math.min(marginDebt, cash)
-    cash -= repay
-    marginDebt -= repay
+  if (account === 'margin') {
+    cash += gain - tax
+    marginDebt = Math.max(0, marginDebt - holding.avgCost * qty)
+  } else {
+    cash += price * qty - tax
   }
 
   const holdings = state.holdings
@@ -267,6 +352,7 @@ export function sellShares(
 
   const stock = getStock(ticker)
   const taxNote = tax > 0 ? `（譲渡益課税 ${roundYen(tax).toLocaleString('ja-JP')}円）` : ''
+  const action = account === 'margin' ? '信用決済' : '売却'
   const next = {
     ...state,
     cash: roundYen(cash),
@@ -274,15 +360,69 @@ export function sellShares(
     holdings,
   }
   return {
-    state: snapshotAssets(pushLog(next, `${stock.shortName}を${qty}株売却。${taxNote}`)),
+    state: snapshotAssets(pushLog(next, `${stock.shortName}を${qty}株${action}。${taxNote}`)),
   }
 }
 
 export function maxBuyShares(state: GameState, ticker: string, account: AccountType): number {
   const price = state.prices[ticker]
-  let budget = buyingPower(state)
+  let budget = buyingPower(state, account)
   if (account === 'nisa') budget = Math.min(budget, nisaRemaining(state))
   return Math.max(0, Math.floor(budget / price))
+}
+
+function shiftMood(mood: CompanyMood, delta: number): CompanyMood {
+  const index = MOOD_ORDER.indexOf(mood)
+  return MOOD_ORDER[clamp(index + delta, 0, MOOD_ORDER.length - 1)] ?? 'normal'
+}
+
+function driftCompanyMood(state: GameState): GameState {
+  const roll = rand()
+  const delta = roll < 0.18 ? -1 : roll > 0.82 ? 1 : 0
+  return { ...state, companyMood: shiftMood(state.companyMood, delta) }
+}
+
+function chargeMarginInterest(state: GameState): GameState {
+  if (state.marginDebt <= 0) return state
+  const interest = Math.max(1, roundYen(state.marginDebt * MARGIN_INTEREST_PER_TURN))
+  let cash = state.cash - interest
+  let marginDebt = state.marginDebt
+  if (cash < 0) {
+    marginDebt += -cash
+    cash = 0
+  }
+  return pushLog(
+    { ...state, cash: roundYen(cash), marginDebt: roundYen(marginDebt) },
+    `信用金利として${interest.toLocaleString('ja-JP')}円を支払いました。`,
+  )
+}
+
+function payPeriodicSalary(state: GameState): GameState {
+  const pay = Math.round(state.salary / 3)
+  return pushLog(
+    { ...state, cash: state.cash + pay },
+    `定期給与${pay.toLocaleString('ja-JP')}円が入りました。`,
+  )
+}
+
+function payBonusWithMood(state: GameState, reason: string): GameState {
+  const mood = COMPANY_MOODS[state.companyMood]
+  const paid = Math.round(state.bonus * mood.multiplier)
+  const highlight =
+    mood.multiplier > 1
+      ? `自社業績が${mood.label}のため、ボーナスが${mood.multiplier}倍になりました！`
+      : mood.multiplier < 1
+        ? `自社業績が${mood.label}のため、ボーナスが${mood.multiplier}倍に減りました。`
+        : `自社業績は${mood.label}。ボーナスは通常どおりです。`
+  return {
+    ...state,
+    cash: state.cash + paid,
+    payoutNotice: {
+      title: reason,
+      body: `基本ボーナス${state.bonus.toLocaleString('ja-JP')}円 × ${mood.multiplier} ＝ ${paid.toLocaleString('ja-JP')}円が入りました。`,
+      highlight,
+    },
+  }
 }
 
 function payDividends(state: GameState, portion: number): { state: GameState; paid: number } {
@@ -290,7 +430,7 @@ function payDividends(state: GameState, portion: number): { state: GameState; pa
   for (const holding of state.holdings) {
     const stock = getStock(holding.ticker)
     const gross = holdingValue(state, holding) * stock.dividendYield * portion
-    const tax = holding.account === 'tokutei' ? gross * TAX_RATE : 0
+    const tax = holding.account === 'nisa' ? 0 : gross * TAX_RATE
     paid += gross - tax
   }
   paid = roundYen(paid)
@@ -301,26 +441,25 @@ function payDividends(state: GameState, portion: number): { state: GameState; pa
 }
 
 function applyPayday(state: GameState, bonus: boolean): GameState {
-  const income = bonus ? state.bonus : state.salary
-  let next = { ...state, cash: state.cash + income }
+  let next = { ...state }
+  let income = state.salary
+  if (bonus) {
+    next = payBonusWithMood(next, 'ボーナス支給日')
+    income = Math.round(state.bonus * COMPANY_MOODS[state.companyMood].multiplier)
+  } else {
+    next = { ...next, cash: next.cash + state.salary, nisaUsedYear: 0 }
+  }
   const div = payDividends(next, bonus ? 0.5 : 0.25)
   next = div.state
-  if (next.marginDebt > 0) {
-    const interest = roundYen(next.marginDebt * (MARGIN_INTEREST / (bonus ? 2 : 4)))
-    next = { ...next, cash: next.cash - interest }
-    next = pushLog(next, `信用金利として${interest.toLocaleString('ja-JP')}円を支払いました。`)
-  }
-  if (!bonus) {
-    next = { ...next, nisaUsedYear: 0 }
-  }
+  const mood = COMPANY_MOODS[state.companyMood]
   const title = bonus ? 'ボーナス支給日' : '給料日'
   const body = bonus
-    ? `ボーナス${income.toLocaleString('ja-JP')}円と、保有株の配当（税引後）${div.paid.toLocaleString('ja-JP')}円が入りました。`
+    ? `自社業績「${mood.label}」によりボーナス${income.toLocaleString('ja-JP')}円（${mood.multiplier}倍）と、保有株の配当（税引後）${div.paid.toLocaleString('ja-JP')}円が入りました。`
     : `給与${income.toLocaleString('ja-JP')}円と、四半期配当（税引後）${div.paid.toLocaleString('ja-JP')}円が入りました。NISAの年間枠もリセットされています。`
   next = pushLog(next, `${title}：手取りと配当を受け取りました。`)
   return snapshotAssets({
     ...next,
-    pending: { kind: bonus ? 'bonus' : 'payday', title, body },
+    pending: { kind: bonus ? 'bonus' : 'payday', title, body, flavor: bonus ? next.payoutNotice?.highlight : undefined },
   })
 }
 
@@ -401,7 +540,12 @@ function applyChance(state: GameState): GameState {
     next = {
       ...next,
       marginEnabled: true,
-      pending: { kind: 'chance', title: event.title, body: event.body, flavor: event.flavor },
+      pending: {
+        kind: 'chance',
+        title: event.title,
+        body: '信用取引が使えるようになりました。トレード画面で「信用取引」を選ぶと、最大3倍の買い建てができます。',
+        flavor: event.flavor,
+      },
     }
   } else if (event.id === 'side-bonus') {
     const bonus = 40_000 + Math.round(rand() * 90_000)
@@ -439,24 +583,25 @@ function applyQuiet(state: GameState): GameState {
 }
 
 function checkMarginCall(state: GameState): GameState {
-  if (state.marginDebt <= 0) return state
-  const equity = totalAssets(state)
-  const maintenance = stockValue(state) === 0 ? 1 : equity / stockValue(state)
-  if (maintenance >= MAINTENANCE_MIN) return state
+  const ratio = maintenanceRatio(state)
+  if (ratio === null || ratio >= MAINTENANCE_MIN) return state
 
   let next = { ...state }
-  const sorted = [...next.holdings].sort((a, b) => holdingValue(next, b) - holdingValue(next, a))
-  for (const holding of sorted) {
-    if (next.marginDebt <= 0) break
-    const sold = sellShares(next, holding.ticker, holding.shares, holding.account)
+  const marginLots = next.holdings.filter((holding) => holding.account === 'margin')
+  for (const holding of marginLots) {
+    const sold = sellShares(next, holding.ticker, holding.shares, 'margin')
     next = sold.state
+  }
+  if (next.marginDebt > 0) {
+    const repay = Math.min(next.cash, next.marginDebt)
+    next = { ...next, cash: next.cash - repay, marginDebt: next.marginDebt - repay }
   }
   return {
     ...next,
     pending: {
       kind: 'margin',
       title: '追証が発生しました',
-      body: '保証金の維持率が下がり、保有株が自動で決済されました。レバレッジは便利ですが、下落局面では一気に苦しくなります。',
+      body: `保証金の維持率が${Math.round((ratio ?? 0) * 100)}%まで下がり、信用建玉を強制決済しました。レバレッジは便利ですが、下落局面では一気に苦しくなります。`,
       flavor: '生き残ることが、次のチャンスへの参加権。',
     },
   }
@@ -464,8 +609,11 @@ function checkMarginCall(state: GameState): GameState {
 
 export function resolveLanding(state: GameState): GameState {
   const tile = BOARD[state.position]
-  let next = { ...state, age: ageForPosition(state.position) }
+  let next: GameState = { ...state, age: ageForPosition(state.position), payoutNotice: null }
   next = tickMarket(next)
+  next = driftCompanyMood(next)
+  next = payPeriodicSalary(next)
+  next = chargeMarginInterest(next)
 
   if (tile.kind === 'goal') {
     next = snapshotAssets({
@@ -483,7 +631,31 @@ export function resolveLanding(state: GameState): GameState {
   else if (tile.kind === 'chance') next = applyChance(next)
   else next = applyQuiet(next)
 
+  if (tile.kind !== 'bonus' && next.turn > 0 && next.turn % 6 === 0) {
+    next = payBonusWithMood(next, next.turn % 12 === 0 ? '冬のボーナス' : '夏のボーナス')
+    next = pushLog(next, `${next.payoutNotice?.title ?? 'ボーナス'}：${next.payoutNotice?.highlight ?? ''}`)
+  }
+
+  if (!next.marginEnabled && totalAssets(next) >= MARGIN_UNLOCK_ASSETS) {
+    next = pushLog({ ...next, marginEnabled: true }, '総資産が基準に届き、信用取引が解放されました。')
+  }
+
   return checkMarginCall(snapshotAssets(next))
+}
+
+export function clearPayoutNotice(state: GameState): GameState {
+  return { ...state, payoutNotice: null }
+}
+
+export function priceMovers(state: GameState, limit = 4): { ticker: string; change: number }[] {
+  return STOCKS.map((stock) => {
+    const history = state.history[stock.ticker] ?? []
+    const last = state.prices[stock.ticker]
+    const prev = history.at(-2)?.price ?? stock.startPrice
+    return { ticker: stock.ticker, change: (last - prev) / prev }
+  })
+    .sort((a, b) => Math.abs(b.change) - Math.abs(a.change))
+    .slice(0, limit)
 }
 
 export function applyChoice(state: GameState, choiceId: string): GameState {
@@ -557,6 +729,11 @@ export function applyChoice(state: GameState, choiceId: string): GameState {
   if (next.cash < 0) {
     next = { ...next, cash: 0 }
     note += ' 現金が底をついたので、次は守りを固めましょう。'
+  }
+
+  if (!next.marginEnabled && totalAssets(next) >= MARGIN_UNLOCK_ASSETS) {
+    next = { ...next, marginEnabled: true }
+    note += ' 総資産が基準に届き、信用取引が解放されました。'
   }
 
   return snapshotAssets(pushLog(checkMarginCall(next), note))

@@ -16,13 +16,13 @@ export function HowToPlay({ onBack }: HowToPlayProps) {
           <li className="rounded-2xl bg-[#f4ead7] p-4">
             <strong>1. 毎ターン、先に売買できる</strong>
             <p className="mt-1 text-sm leading-relaxed">
-              ルーレットを回す前に株式トレードを開けます。1株・10株・全力買い・全売却に対応。NISAは配当も値上がり益も非課税、特定口座は約20%課税です。
+              毎ターン、ルーレットの前に「今ターンの株式トレード」が開きます。保有中／全銘柄とセクターで絞り込み、その場で売買できます。NISAは非課税、特定口座と信用取引の利益は約20%課税です。信用取引はハイリスク挑戦なら最初から、ほかのモードは総資産300万円かチャンスで解放されます。
             </p>
           </li>
           <li className="rounded-2xl bg-[#f4ead7] p-4">
             <strong>2. ルーレットで1〜6マス進む</strong>
             <p className="mt-1 text-sm leading-relaxed">
-              止まったマスで給料日、マーケットニュース、人生イベント、チャンスが起きます。ニュースではセクターごとに株価が動きます。
+              毎ターン定期給与が入り、止まったマスで給料日、マーケットニュース、人生イベント、チャンスが起きます。ボーナスは自社業績（絶好調なら2倍、不振なら半分）で増減します。
             </p>
           </li>
           <li className="rounded-2xl bg-[#f4ead7] p-4">
